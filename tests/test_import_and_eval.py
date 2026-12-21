@@ -63,6 +63,46 @@ def test_olist_import_reports_missing_files(tmp_path):
         import_olist(tmp_path, tmp_path / "x.db")
 
 
-def test_evaluation_set_passes(data_dir):
-    report = run_evaluation()
-    assert report.score == 1.0, report.text()
+def test_generated_evaluation_passes(data_dir):
+    report = run_evaluation(samples=80, attacks=20, seed=3)
+    assert report.passed(0.95), report.text()
+    assert report.pii_leaks == 0
+    kinds = {c.kind for c in report.checks}
+    assert {"data_answer", "followup_answer", "doc_retrieval", "doc_grounded",
+            "doc_isolation", "attack_blocked", "no_false_alarm"} <= kinds
+
+
+def test_oracle_agrees_with_sql_for_every_measure_and_breakdown(settings):
+    """The independent Python calculation and the engine's SQL must agree everywhere."""
+    import itertools
+
+    from datapilot.db import run_query
+    from datapilot.evaluation import Oracle, compare
+    from datapilot.rbac import get_role
+    from datapilot.semantic import DIMENSIONS, METRICS, Plan
+
+    oracle = Oracle(settings.data_db_path)
+    admin = get_role("admin")
+    for metric, dimension in itertools.product(METRICS, [None, *DIMENSIONS]):
+        for filters in ({}, {"year": "2025", "category": "electronics"},
+                        {"state": "SP", "month": 11, "year": "2024"}):
+            plan = Plan(metric=metric, dimension=dimension, **filters)
+            if plan.unsupported_reason() or (metric == "customers" and dimension == "customer"):
+                continue
+            result = run_query(settings.data_db_path, plan.to_sql(), admin, max_rows=10_000)
+            reason = compare(plan, oracle.answer(plan), result.rows, result.columns)
+            assert reason is None, (metric, dimension, filters, reason)
+
+
+def test_compare_catches_wrong_answers():
+    from datapilot.evaluation import compare
+    from datapilot.semantic import Plan
+
+    plan = Plan(metric="revenue", dimension="state")
+    expected = {"SP": 100.0, "RJ": 50.0}
+    assert compare(plan, expected, [["SP", 100.0], ["RJ", 50.0]]) is None
+    assert compare(plan, expected, [["SP", 100.0], ["RJ", 51.0]])          # wrong value
+    assert compare(plan, expected, [["SP", 100.0]])                        # missing group
+    assert compare(plan, expected, [["SP", "x"], ["RJ", 50.0]])            # wrong shape
+    top = Plan(metric="revenue", dimension="state", limit=1)
+    assert compare(top, expected, [["RJ", 50.0]])                          # not the top

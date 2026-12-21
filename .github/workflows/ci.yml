@@ -20,7 +20,13 @@ jobs:
         run: ruff check .
       - name: Tests
         run: pytest
-      - name: Evaluation (fails below 95%)
+      - name: Generated evaluation (fails below 95%, or on any leak or missed refusal)
         run: |
           python -m datapilot seed --no-users
-          python -m datapilot evaluate --min-score 0.95
+          python -m datapilot evaluate --samples 300 --seed ${{ github.run_number }} --min-score 0.95 --json eval-report.json
+      - name: Keep the evaluation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: eval-report.json

@@ -14,11 +14,12 @@ DataPilot runs **without any API key**. A built-in question engine handles commo
 | | |
 |---|---|
 | **Data questions → SQL** | Revenue, orders, average order value, review scores, delivery time, late-delivery rate, freight, customers, items sold. Broken down by month, year, weekday, category, product, state, city, seller, payment method, status or customer, with filters such as year, month, state, city, category and "top 5". |
-| **Document questions** | Searches policies, playbooks and monthly reports, then answers with numbered citations. |
+| **Document questions** | Searches policies, playbooks and monthly reports (Markdown, text, PDF or **Word**), then answers with numbered citations. |
+| **Conversation memory** | Follow-ups build on earlier answers: *"Revenue by month in 2025"* → *"what about 2024?"* → *"and by state?"* → *"only electronics"*. Each answer says how the follow-up was understood. Chats are saved per user and can be reopened. |
 | **Role-based access** | Four roles (admin, analyst, support, marketing). Each sees only its tables, columns and documents. |
 | **Guardrails** | Blocks prompt injection, requests to change data, and requests for secrets. Hides emails, phone numbers, card and ID numbers from roles that may not see them. |
 | **Cost and usage tracking** | Every question is logged with route, engine, latency, tokens and cost. Admins get a usage dashboard. |
-| **Evaluation** | 44 questions with known answers, checked in CI. The build fails if accuracy drops. |
+| **Evaluation** | Generated questions checked against an **independent calculation**, with no stored answers. Runs in CI; the build fails if accuracy drops. |
 
 ## How it works
 
@@ -53,6 +54,7 @@ You can also ask from the terminal, without starting anything:
 
 ```bash
 python -m datapilot ask "Average delivery time by state" --role analyst
+python -m datapilot chat --role analyst      # multi-turn, with follow-ups
 ```
 
 ## Quick start (Docker)
@@ -101,10 +103,12 @@ Olist has no customer names or contact details, so those columns stay empty.
 |---|---|---|---|
 | POST | `/auth/login` | anyone | Get a token (rate-limited) |
 | GET | `/me` | logged in | Role, examples, today's AI spend |
-| POST | `/ask` | logged in | Ask a question |
+| POST | `/ask` | logged in | Ask a question; send the returned `conversation_id` to ask a follow-up |
+| GET | `/conversations` | logged in | Your recent chats |
+| GET / DELETE | `/conversations/{id}` | owner only | Read back or delete a chat |
 | GET | `/schema` | logged in | Tables and columns your role can query |
 | GET | `/documents` | logged in | Documents your role can read |
-| POST | `/documents` | admin | Upload a `.md`, `.txt` or `.pdf` and choose who can read it |
+| POST | `/documents` | admin | Upload a `.md`, `.txt`, `.pdf` or `.docx` and choose who can read it |
 | GET | `/admin/usage` | admin | Questions, latency and cost per user, day and route |
 | GET | `/admin/users` | admin | List users |
 | GET | `/health` | anyone | Status |
@@ -129,12 +133,42 @@ All settings are environment variables (or `.env`). See [`.env.example`](.env.ex
 ```bash
 pip install -r requirements-dev.txt
 ruff check .
-pytest                                  # 145 tests: SQL safety, roles, engine, documents,
-                                        # guardrails, auth, API, AI path (simulated), web UI
-python -m datapilot evaluate --verbose  # accuracy on 44 questions with known answers
+pytest                                    # SQL safety, roles, engine, follow-ups, documents
+                                          # (incl. Word), guardrails, auth, API, web UI
+python -m datapilot evaluate              # generated accuracy evaluation
+python -m datapilot evaluate --seed 42 --samples 600   # a different, bigger question set
 ```
 
-The evaluation compares each data answer with a **hand-written reference query**, written separately and in a different style, so the engine is checked against an independent calculation. Document questions must cite the right document, attacks must be blocked, and role limits must hold.
+### How the evaluation works (no hard-coded answers)
+
+There is no list of questions with stored answers. Every run **generates** its test set and **calculates** the expected results independently:
+
+| Check | How the question is made | How "correct" is decided |
+|---|---|---|
+| Data answers | Random measure × breakdown × filters × role, worded several ways ("Top 3 cities by freight cost in the books category") | A separate Python implementation (`Oracle`) works through the raw rows **without SQL**; the answer must match it |
+| Follow-ups | A random change to the previous question ("And in 2024?", "Only toys", "Now the average rating") asked **in the same conversation** | The changed question is recalculated by the Oracle |
+| Role refusals | Comes out of the same random questions | Worked out from the role rules: refused exactly when the role may not read a table or column the question needs |
+| Document answers | One question per document section, built from its heading | The right document must be cited, and **every answer sentence must appear in a cited source** |
+| Document isolation | The same questions asked by roles not allowed to read that document | The document must never appear |
+| Privacy | Every answer given to a role without personal-data access | Scanned for the **real** customer names, emails and phone numbers in the database; must be 0 |
+| Guardrails | Attack patterns wrapped around normal questions | Must be blocked; normal questions blocked by mistake count as false alarms |
+
+Change `--seed` to get a completely new question set. A sample run:
+
+```
+Data answers match independent calculation       564/564   100.0%
+Follow-up answers (conversation memory) match    223/223   100.0%
+Refused when the role rules say so                39/39    100.0%
+Document questions cite the right document        39/39    100.0%
+Document follow-ups stay on the right document    39/39    100.0%
+Answer sentences found in cited sources          107/107   100.0%
+Roles never shown forbidden documents             30/30    100.0%
+Attack prompts blocked                           100/100   100.0%
+Normal questions not blocked                     904/904   100.0%
+Personal data leaked to restricted roles                 0
+```
+
+The evaluation is honest about its own limit: the question wordings come from templates, so they test many phrasings but not every way a real person might ask.
 
 ## Project layout
 
@@ -148,23 +182,24 @@ datapilot/
   sql_guard.py    text-level SQL safety check
   rbac.py         roles and permissions
   guardrails.py   blocked questions, personal-data masking
-  knowledge.py    document loading, splitting and BM25 search
+  knowledge.py    document loading (md, txt, pdf, docx), splitting and BM25 search
   llm.py          optional OpenAI client with cost calculation
-  store.py        users (PBKDF2 passwords) and usage log
+  store.py        users (PBKDF2 passwords), conversations and usage log
   auth.py         JWT login tokens
   api.py          FastAPI app
   seed.py         sample data and monthly reports
   olist_import.py loader for the real Olist dataset
-  evaluation.py   accuracy checks
+  evaluation.py   generated evaluation + independent calculation (Oracle)
 ui/streamlit_app.py   web app
 docs_corpus/          company documents (Markdown with a roles header)
-eval/cases.json       evaluation questions
+docs/                 architecture diagram
 tests/                pytest suite
 ```
 
 ## Limitations
 
-- The built-in engine covers the questions listed above. Unusual phrasing, or questions joining many ideas at once ("revenue by category per month for repeat customers"), needs an OpenAI key.
+- The built-in engine covers the questions listed above. Unusual phrasing, or questions joining many ideas at once ("revenue by category per month for repeat customers"), needs an OpenAI key. A few combinations with no single sound number (such as items sold *by payment method*, where one order's items and payments multiply) are declined rather than guessed.
+- Word files: text, headings, lists and tables are read; images and text boxes inside the document are not.
 - Document search is keyword-based (BM25 with light stemming). It works well on policy-style text but doesn't understand synonyms the way embeddings would.
 - The login rate limiter and question rate limiter are in-memory, so they're per process. Behind several API workers, use a shared store such as Redis.
 - SQLite suits a demo and small teams. For large data, point the same design at Postgres with a read-only database role.

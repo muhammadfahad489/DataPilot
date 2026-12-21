@@ -128,9 +128,12 @@ def chat_page(me: dict) -> None:
         with st.chat_message("user"):
             st.markdown(question)
         with st.chat_message("assistant"), st.spinner("Thinking..."):
-            response = api("POST", "/ask", json={"question": question})
+            response = api("POST", "/ask", json={
+                "question": question,
+                "conversation_id": st.session_state.get("conversation_id")})
             if response.ok:
                 answer = response.json() | {"role": "assistant"}
+                st.session_state.conversation_id = answer.get("conversation_id")
             else:
                 answer = {"role": "assistant", "status": "error", "answer": error_text(response)}
             render_answer(answer)
@@ -147,7 +150,8 @@ def documents_page(me: dict) -> None:
         return
     st.subheader("Add a document")
     with st.form("upload", clear_on_submit=True):
-        file = st.file_uploader("File (.md, .txt or .pdf, max 5 MB)", type=["md", "txt", "pdf"])
+        file = st.file_uploader("File (.md, .txt, .pdf or .docx, max 5 MB)",
+                                type=["md", "txt", "pdf", "docx"])
         title = st.text_input("Title (optional)")
         roles = st.multiselect("Who can read it", ["admin", "analyst", "support", "marketing"],
                                default=["admin", "analyst", "support", "marketing"])
@@ -196,6 +200,31 @@ def usage_page() -> None:
     st.dataframe(pd.DataFrame(data["recent"]), width="stretch", hide_index=True)
 
 
+def recent_chats(page: str) -> None:
+    """Reopen an earlier conversation; follow-up questions keep its context."""
+    if page != "Ask":
+        return
+    response = api("GET", "/conversations")
+    chats = response.json() if response.ok else []
+    if not chats:
+        return
+    st.caption("Recent chats")
+    for chat in chats[:8]:
+        label = chat["title"] if len(chat["title"]) <= 34 else chat["title"][:33] + "…"
+        current = chat["id"] == st.session_state.get("conversation_id")
+        if st.button(("▸ " if current else "") + label, key=f"chat-{chat['id']}",
+                     width="stretch"):
+            detail = api("GET", f"/conversations/{chat['id']}")
+            if detail.ok:
+                messages = []
+                for turn in detail.json()["turns"]:
+                    messages.append({"role": "user", "content": turn["question"]})
+                    messages.append(turn["response"] | {"role": "assistant"})
+                st.session_state.messages = messages
+                st.session_state.conversation_id = chat["id"]
+                st.rerun()
+
+
 # ------------------------------------------------------------------ main
 
 def main() -> None:
@@ -219,9 +248,11 @@ def main() -> None:
             st.caption("Running on the built-in engine (no AI key set).")
         pages = ["Ask", "Documents", "Data"] + (["Usage"] if me["can_manage"] else [])
         page = st.radio("Go to", pages, label_visibility="collapsed")
-        if st.button("Clear chat"):
+        if st.button("New chat", type="primary"):
             st.session_state.messages = []
+            st.session_state.pop("conversation_id", None)
             st.rerun()
+        recent_chats(page)
         if st.button("Log out"):
             st.session_state.clear()
             st.rerun()

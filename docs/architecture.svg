@@ -97,7 +97,7 @@
   <text class="t" x="350" y="499" text-anchor="middle">Router</text>
   <text class="s" x="350" y="521" text-anchor="middle">data or documents?</text>
   <text class="s" x="350" y="538" text-anchor="middle">keyword scoring</text>
-  <text class="s" x="350" y="555" text-anchor="middle">AI breaks ties</text>
+  <text class="s" x="350" y="555" text-anchor="middle">memory for follow-ups</text>
 
   <!-- Answer engines group -->
   <rect class="group" x="455" y="415" width="330" height="220" rx="12"/>
@@ -146,7 +146,7 @@
   <path class="flow" d="M700,635 V696" marker-end="url(#arrow)"/>
   <text class="edge" x="708" y="671">role-filtered search</text>
   <path class="flow" d="M1140,570 V696" marker-end="url(#arrow)"/>
-  <text class="edge" x="1148" y="671">log every question</text>
+  <text class="edge" x="1148" y="671">save turn + usage</text>
 
   <rect class="amber" x="65" y="700" width="215" height="105" rx="10"/>
   <text class="t" x="172.5" y="726" text-anchor="middle">Two-layer SQL safety</text>
@@ -166,13 +166,13 @@
   <text class="t" x="780" y="726" text-anchor="middle">Knowledge base</text>
   <text class="s" x="780" y="749" text-anchor="middle">policies · playbooks · SLAs</text>
   <text class="s" x="780" y="768" text-anchor="middle">auto-generated monthly reports</text>
-  <text class="s" x="780" y="787" text-anchor="middle">admin uploads (.md · .txt · .pdf)</text>
+  <text class="s" x="780" y="787" text-anchor="middle">uploads: .md · .txt · .pdf · .docx</text>
 
   <rect class="slate" x="960" y="700" width="285" height="105" rx="10"/>
   <text class="t" x="1102.5" y="726" text-anchor="middle">App database</text>
   <text class="s" x="1102.5" y="749" text-anchor="middle">users (PBKDF2 password hashes)</text>
-  <text class="s" x="1102.5" y="768" text-anchor="middle">usage log: route, latency, cost</text>
-  <text class="s" x="1102.5" y="787" text-anchor="middle">daily AI budget per user</text>
+  <text class="s" x="1102.5" y="768" text-anchor="middle">conversations (chat memory)</text>
+  <text class="s" x="1102.5" y="787" text-anchor="middle">usage log: latency, tokens, cost</text>
 
   <!-- ============ RIGHT COLUMN ============ -->
   <rect class="band" x="1290" y="100" width="270" height="255" rx="14"/>
@@ -204,24 +204,25 @@
 
   <rect class="band" x="1290" y="660" width="270" height="165" rx="14"/>
   <text class="label" x="1310" y="684">AT A GLANCE</text>
-  <text class="xs" x="1310" y="712">• 4 roles, enforced in the database</text>
-  <text class="xs" x="1310" y="738">• Runs free with no API key</text>
-  <text class="xs" x="1310" y="764">• Every answer shows its SQL or sources</text>
-  <text class="xs" x="1310" y="790">• Every question logged with its cost</text>
+  <text class="xs" x="1310" y="708">• 4 roles, enforced in the database</text>
+  <text class="xs" x="1310" y="730">• Runs free with no API key</text>
+  <text class="xs" x="1310" y="752">• Remembers the conversation</text>
+  <text class="xs" x="1310" y="774">• Every answer shows its SQL or sources</text>
+  <text class="xs" x="1310" y="796">• Every question logged with its cost</text>
 
   <!-- ============ QUALITY ============ -->
   <rect class="band" x="40" y="840" width="1520" height="80" rx="14"/>
   <text class="label" x="60" y="864">QUALITY &amp; DELIVERY</text>
-  <rect class="chip" x="60" y="876" width="212" height="30" rx="15"/>
-  <text class="chiptext" x="166" y="895" text-anchor="middle">145 automated tests (pytest)</text>
-  <rect class="chip" x="286" y="876" width="232" height="30" rx="15"/>
-  <text class="chiptext" x="402" y="895" text-anchor="middle">44-question accuracy evaluation</text>
-  <rect class="chip" x="532" y="876" width="90" height="30" rx="15"/>
-  <text class="chiptext" x="577" y="895" text-anchor="middle">ruff lint</text>
-  <rect class="chip" x="636" y="876" width="145" height="30" rx="15"/>
-  <text class="chiptext" x="708.5" y="895" text-anchor="middle">GitHub Actions CI</text>
-  <rect class="chip" x="795" y="876" width="230" height="30" rx="15"/>
-  <text class="chiptext" x="910" y="895" text-anchor="middle">Docker Compose (API + web app)</text>
-  <rect class="chip" x="1039" y="876" width="175" height="30" rx="15"/>
-  <text class="chiptext" x="1126.5" y="895" text-anchor="middle">Olist dataset importer</text>
+  <rect class="chip" x="60" y="876" width="186" height="30" rx="15"/>
+  <text class="chiptext" x="153" y="895" text-anchor="middle">Automated tests (pytest)</text>
+  <rect class="chip" x="260" y="876" width="330" height="30" rx="15"/>
+  <text class="chiptext" x="425" y="895" text-anchor="middle">Generated evaluation vs independent calculation</text>
+  <rect class="chip" x="604" y="876" width="90" height="30" rx="15"/>
+  <text class="chiptext" x="649" y="895" text-anchor="middle">ruff lint</text>
+  <rect class="chip" x="708" y="876" width="145" height="30" rx="15"/>
+  <text class="chiptext" x="780.5" y="895" text-anchor="middle">GitHub Actions CI</text>
+  <rect class="chip" x="867" y="876" width="230" height="30" rx="15"/>
+  <text class="chiptext" x="982" y="895" text-anchor="middle">Docker Compose (API + web app)</text>
+  <rect class="chip" x="1111" y="876" width="175" height="30" rx="15"/>
+  <text class="chiptext" x="1198.5" y="895" text-anchor="middle">Olist dataset importer</text>
 </svg>

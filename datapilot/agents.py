@@ -81,6 +81,14 @@ def _extract_sql(text: str) -> str | None:
     return candidate if re.match(r"(select|with)\b", candidate, re.IGNORECASE) else None
 
 
+def conversation_context(history: list[tuple[str, str]]) -> str:
+    """Earlier turns, so the model can resolve follow-ups like 'and for 2024?'."""
+    if not history:
+        return ""
+    lines = [f"Q: {q}\nA: {a[:400]}" for q, a in history[-3:]]
+    return "Earlier in this conversation:\n" + "\n".join(lines) + "\n\n"
+
+
 def guess_chart(columns: list[str], rows: list[list]) -> str | None:
     if len(columns) != 2 or len(rows) < 2:
         return None
@@ -116,20 +124,21 @@ class DataAgent:
                          timeout_s=self.timeout_s)
 
     def answer(self, question: str, role: Role, *, allow_llm: bool,
-               plan: Plan | None = None) -> DataAnswer:
+               plan: Plan | None = None, history=()) -> DataAnswer:
         plan = plan or self.parser.parse(question, role)
         if plan is not None:
             result = self.run(plan.to_sql(), role)
             return DataAnswer(summarize(plan, result.columns, result.rows), result, "builtin",
                               plan.chart, plan=plan)
         if allow_llm and self.llm.available:
-            return self._answer_with_llm(question, role)
+            return self._answer_with_llm(question, role, list(history))
         raise NotUnderstoodError(question)
 
-    def _answer_with_llm(self, question: str, role: Role) -> DataAnswer:
+    def _answer_with_llm(self, question: str, role: Role, history: list) -> DataAnswer:
         usage = Usage()
         system = SQL_SYSTEM_PROMPT.format(schema=describe_schema(self.db_path, role))
-        prompt = f"Question: {question}"
+        context = conversation_context(history)
+        prompt = f"{context}Question: {question}"
         last_error = ""
         result: QueryResult | None = None
         for _attempt in range(2):
@@ -145,7 +154,8 @@ class DataAgent:
                 raise
             except (UnsafeSQLError, QueryError) as exc:
                 last_error = str(exc)
-                prompt = (f"Question: {question}\n\nYour previous query:\n```sql\n{sql}\n```\n"
+                prompt = (f"{context}Question: {question}\n\nYour previous query:\n"
+                          f"```sql\n{sql}\n```\n"
                           f"failed with: {last_error}\nWrite a corrected query.")
         if result is None:
             raise QueryError(f"Could not build a working query: {last_error}")
@@ -169,8 +179,9 @@ class DocsAgent:
         self.kb = kb
         self.llm = llm
 
-    def answer(self, question: str, role: Role, *, allow_llm: bool) -> DocsAnswer:
-        hits = self.kb.search(question, role.name, k=4)
+    def answer(self, question: str, role: Role, *, allow_llm: bool,
+               search: str | None = None, history=()) -> DocsAnswer:
+        hits = self.kb.search(search or question, role.name, k=4)
         if not hits:
             return DocsAnswer("I couldn't find anything about that in the documents your "
                               "role can access.", [], "builtin")
@@ -180,16 +191,18 @@ class DocsAgent:
                 for i, h in enumerate(hits, 1))
             try:
                 text, usage = self.llm.complete(
-                    DOCS_SYSTEM_PROMPT, f"Excerpts:\n{context}\n\nQuestion: {question}",
+                    DOCS_SYSTEM_PROMPT, f"Excerpts:\n{context}\n\n"
+                    f"{conversation_context(list(history))}Question: {question}",
                     max_tokens=400)
                 if text:
                     return DocsAnswer(text, hits, "openai", usage)
             except LLMError:
                 pass  # fall back to the built-in answer below
-        return DocsAnswer(self._extractive(question, hits), hits, "builtin")
+        focus = question if search else None
+        return DocsAnswer(self._extractive(search or question, hits, focus), hits, "builtin")
 
-    def _extractive(self, question: str, hits: list[Hit]) -> str:
-        sentences = self.kb.best_sentences(question, hits, limit=3)
+    def _extractive(self, question: str, hits: list[Hit], focus: str | None = None) -> str:
+        sentences = self.kb.best_sentences(question, hits, limit=3, focus=focus)
         if not sentences:
             top = hits[0].passage
             return f"{top.text[:400].strip()} [1]"

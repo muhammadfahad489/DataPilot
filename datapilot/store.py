@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -39,6 +41,26 @@ CREATE TABLE IF NOT EXISTS usage_log (
     detail             TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_log(username, ts);
+CREATE TABLE IF NOT EXISTS conversations (
+    id          TEXT PRIMARY KEY,
+    username    TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(username, updated_at);
+CREATE TABLE IF NOT EXISTS turns (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    ts               TEXT NOT NULL,
+    question         TEXT NOT NULL,
+    route            TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    answer           TEXT NOT NULL,
+    plan_json        TEXT,             -- the built-in engine's plan, for follow-ups
+    response_json    TEXT NOT NULL     -- full response, to show the chat again later
+);
+CREATE INDEX IF NOT EXISTS idx_turns_conversation ON turns(conversation_id, id);
 """
 
 _ITERATIONS = 240_000
@@ -71,6 +93,20 @@ _DUMMY_HASH = hash_password(secrets.token_hex(8))
 class User:
     username: str
     role: str
+
+
+@dataclass
+class Turn:
+    question: str
+    route: str
+    status: str
+    answer: str
+    plan: dict | None
+    response: dict
+
+
+class ConversationNotFoundError(LookupError):
+    """No conversation with that id belongs to this user."""
 
 
 @dataclass
@@ -215,3 +251,69 @@ class AppStore:
             "per_route": [dict(r) for r in per_route],
             "recent": [dict(r) for r in recent],
         }
+
+    # ------------------------------------------------------------- conversations
+    def start_conversation(self, username: str, title: str) -> str:
+        conversation_id = uuid.uuid4().hex
+        now = _now().isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT INTO conversations VALUES (?,?,?,?,?)",
+                         (conversation_id, username, title.strip()[:80] or "New chat", now, now))
+        return conversation_id
+
+    def _owned(self, conn: sqlite3.Connection, conversation_id: str, username: str) -> None:
+        row = conn.execute("SELECT 1 FROM conversations WHERE id = ? AND username = ?",
+                           (conversation_id, username)).fetchone()
+        if row is None:
+            raise ConversationNotFoundError(conversation_id)
+
+    def recent_turns(self, conversation_id: str, username: str, limit: int = 6) -> list[Turn]:
+        with self._connect() as conn:
+            self._owned(conn, conversation_id, username)
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM turns WHERE conversation_id = ? "
+                "ORDER BY id DESC LIMIT ?) ORDER BY id", (conversation_id, limit)).fetchall()
+        return [Turn(r["question"], r["route"], r["status"], r["answer"],
+                     json.loads(r["plan_json"]) if r["plan_json"] else None,
+                     json.loads(r["response_json"])) for r in rows]
+
+    def add_turn(self, conversation_id: str, username: str, question: str, response: dict,
+                 plan: dict | None) -> None:
+        now = _now().isoformat()
+        with self._lock, self._connect() as conn:
+            self._owned(conn, conversation_id, username)
+            conn.execute(
+                "INSERT INTO turns (conversation_id, ts, question, route, status, answer, "
+                "plan_json, response_json) VALUES (?,?,?,?,?,?,?,?)",
+                (conversation_id, now, question[:2000], response["route"], response["status"],
+                 response["answer"][:4000], json.dumps(plan) if plan else None,
+                 json.dumps(response, default=str)))
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?",
+                         (now, conversation_id))
+
+    def list_conversations(self, username: str, limit: int = 30) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(t.id) AS turns "
+                "FROM conversations c LEFT JOIN turns t ON t.conversation_id = c.id "
+                "WHERE c.username = ? GROUP BY c.id ORDER BY c.updated_at DESC LIMIT ?",
+                (username, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_conversation(self, conversation_id: str, username: str) -> dict:
+        with self._connect() as conn:
+            self._owned(conn, conversation_id, username)
+            meta = conn.execute("SELECT id, title, created_at, updated_at FROM conversations "
+                                "WHERE id = ?", (conversation_id,)).fetchone()
+            turns = conn.execute("SELECT question, response_json FROM turns "
+                                 "WHERE conversation_id = ? ORDER BY id",
+                                 (conversation_id,)).fetchall()
+        return dict(meta) | {"turns": [{"question": t["question"],
+                                        "response": json.loads(t["response_json"])}
+                                       for t in turns]}
+
+    def delete_conversation(self, conversation_id: str, username: str) -> None:
+        with self._lock, self._connect() as conn:
+            self._owned(conn, conversation_id, username)
+            conn.execute("DELETE FROM turns WHERE conversation_id = ?", (conversation_id,))
+            conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))

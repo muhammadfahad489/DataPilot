@@ -21,7 +21,8 @@ from pathlib import Path
 
 from .rbac import ROLES
 
-SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf"}
+SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf", ".docx"}
+BINARY_SUFFIXES = {".pdf", ".docx"}  # their roles live in a side file: <name>.roles
 
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could", "do", "does",
@@ -109,15 +110,72 @@ def read_pdf(path: Path) -> str:
     return "\n\n".join((page.extract_text() or "") for page in reader.pages)
 
 
+def read_docx(path: Path) -> tuple[str, str | None]:
+    """Word document as Markdown-like text (headings kept as sections, tables as rows).
+
+    Returns the text and the document's own title (from its properties or a Title
+    paragraph), if it has one.
+    """
+    try:
+        import docx
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+    except ImportError as exc:  # pragma: no cover
+        raise ValueError("Reading Word files needs the 'python-docx' package.") from exc
+    try:
+        document = docx.Document(str(path))
+    except Exception as exc:  # corrupt or not really a .docx
+        raise ValueError(f"Not a readable Word file: {path.name}") from exc
+
+    title = (document.core_properties.title or "").strip() or None
+    blocks: list[str] = []
+    # Walk the body in order so tables stay next to the text around them.
+    for child in document.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            paragraph = Paragraph(child, document)
+            text = paragraph.text.strip()
+            if not text:
+                continue
+            style = (paragraph.style.name or "").lower() if paragraph.style is not None else ""
+            if style == "title":
+                title = title or text
+            elif style.startswith("heading"):
+                level = "".join(ch for ch in style if ch.isdigit()) or "1"
+                blocks.append("#" * min(int(level) + 1, 6) + " " + text)
+            elif "list" in style:
+                blocks.append(f"- {text}")
+            else:
+                blocks.append(text)
+        elif tag == "tbl":
+            rows = []
+            for row in Table(child, document).rows:
+                cells = []
+                for cell in row.cells:
+                    value = " ".join(cell.text.split())
+                    if not cells or value != cells[-1]:  # merged cells repeat their text
+                        cells.append(value)
+                if any(cells):
+                    rows.append(" | ".join(cells))
+            if rows:
+                blocks.append("\n".join(rows))
+    return "\n\n".join(blocks), title
+
+
 def load_document(path: Path, doc_id: str | None = None) -> Document:
     suffix = path.suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
-        raise ValueError(f"Unsupported file type {suffix}; use .md, .txt or .pdf")
-    if suffix == ".pdf":
-        raw = read_pdf(path)
+        raise ValueError(f"Unsupported file type {suffix}; use .md, .txt, .pdf or .docx")
+    if suffix in BINARY_SUFFIXES:
+        own_title = None
+        if suffix == ".pdf":
+            raw = read_pdf(path)
+        else:
+            raw, own_title = read_docx(path)
         sidecar = path.with_suffix(".roles")
         header = sidecar.read_text(encoding="utf-8") if sidecar.exists() else ""
-        title, roles, _ = parse_header(header + "\n" if header else "", path.stem)
+        fallback = own_title or path.stem.replace("_", " ").title()
+        title, roles, _ = parse_header(header + "\n" if header else "", fallback)
         body = raw
     else:
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -195,6 +253,19 @@ class KnowledgeBase:
             total = sum(len(p.tokens) for p in passages)
             self._avg_len = total / len(passages) if passages else 1.0
 
+    def names_a_section(self, question: str, doc_ids: set[str]) -> bool:
+        """Does the question name a section of one of these documents? ("what about sales?"
+        after a monthly report -> the report's Sales section)."""
+        terms = set(tokenize(question))
+        with self._lock:
+            passages = self.passages
+        for p in passages:
+            if p.doc.doc_id in doc_ids and p.heading != p.doc.title:
+                heading = set(tokenize(p.heading))
+                if heading and heading <= terms:
+                    return True
+        return False
+
     def list_documents(self, role: str) -> list[Document]:
         return sorted((d for d in self.documents.values() if d.visible_to(role)),
                       key=lambda d: d.title)
@@ -226,9 +297,15 @@ class KnowledgeBase:
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits[:k]
 
-    def best_sentences(self, query: str, hits: list[Hit], limit: int = 3) -> list[tuple[str, Hit]]:
-        """Pick the sentences that best match the query, for answers without an AI model."""
+    def best_sentences(self, query: str, hits: list[Hit], limit: int = 3,
+                       focus: str | None = None) -> list[tuple[str, Hit]]:
+        """Pick the sentences that best match the query, for answers without an AI model.
+
+        `focus` (a follow-up's own words) counts double, so "what about books?" after a
+        returns question picks the sentence about books.
+        """
         terms = set(tokenize(query))
+        focus_terms = set(tokenize(focus)) if focus else set()
         scored: list[tuple[float, int, str, Hit]] = []
         order = 0
         for rank, hit in enumerate(hits):
@@ -239,7 +316,8 @@ class KnowledgeBase:
                 sentence = sentence.strip()
                 if len(sentence) < 15:
                     continue
-                overlap = len(terms & set(tokenize(sentence)))
+                words = set(tokenize(sentence))
+                overlap = len(terms & words) + 2 * len(focus_terms & words)
                 if overlap:
                     scored.append((overlap + heading_bonus - rank * 0.75, order, sentence, hit))
                     order += 1

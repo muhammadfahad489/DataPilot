@@ -7,6 +7,7 @@ guardrails -> budget check -> route (data or documents) -> answer -> hide person
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
 
@@ -17,10 +18,10 @@ from .guardrails import check_question, mask_pii, mask_value
 from .knowledge import KnowledgeBase
 from .llm import LLM, LLMError, Usage, build_llm
 from .rbac import get_role
-from .router import DATA, DOCS, route
-from .semantic import SemanticParser, Vocabulary
+from .router import DATA, DOCS, route, score
+from .semantic import Plan, SemanticParser, Vocabulary, describe_plan
 from .sql_guard import UnsafeSQLError
-from .store import AppStore, UsageRecord, User
+from .store import AppStore, Turn, UsageRecord, User
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ class Response:
     latency_ms: float = 0.0
     tokens: int = 0
     cost_usd: float = 0.0
+    conversation_id: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -75,38 +77,49 @@ class Assistant:
     def examples(self, role_name: str) -> list[str]:
         return list(get_role(role_name).examples)
 
-    def ask(self, user: User, question: str) -> Response:
+    def ask(self, user: User, question: str, conversation_id: str | None = None) -> Response:
+        """Answer one question. Pass the conversation_id from an earlier answer to ask a
+        follow-up; raises ConversationNotFoundError for someone else's conversation."""
         started = time.perf_counter()
         role = get_role(user.role)
         question = (question or "").strip()
         usage = Usage()
-        response = self._answer(user, role, question, usage)
+        if conversation_id:
+            history = self.store.recent_turns(conversation_id, user.username)
+        else:
+            conversation_id = self.store.start_conversation(user.username, question)
+            history = []
+        response, plan = self._answer(user, role, question, usage, history)
 
         if not role.view_pii:
             response.answer = mask_pii(response.answer)
             response.rows = [[mask_value(v) for v in row] for row in response.rows]
             for source in response.sources:
                 source.snippet = mask_pii(source.snippet)
+        response.conversation_id = conversation_id
         response.latency_ms = round((time.perf_counter() - started) * 1000, 1)
         response.tokens = usage.prompt_tokens + usage.completion_tokens
         response.cost_usd = usage.cost_usd
 
         try:
+            self.store.add_turn(conversation_id, user.username, question or "(empty)",
+                                response.to_dict(), asdict(plan) if plan else None)
             self.store.log(UsageRecord(
                 username=user.username, role=user.role, question=question or "(empty)",
                 route=response.route, engine=response.engine, status=response.status,
                 latency_ms=response.latency_ms, prompt_tokens=usage.prompt_tokens,
                 completion_tokens=usage.completion_tokens, cost_usd=usage.cost_usd,
                 detail=None if response.status == "ok" else response.answer))
-        except Exception:  # logging must never break answering
-            log.exception("Could not write the usage log")
+        except Exception:  # saving history/logs must never break answering
+            log.exception("Could not save the conversation turn or usage log")
         return response
 
-    def _answer(self, user: User, role, question: str, usage: Usage) -> Response:
+    def _answer(self, user: User, role, question: str, usage: Usage,
+                history: list[Turn]) -> tuple[Response, Plan | None]:
         verdict = check_question(question, self.settings.max_question_chars)
         if not verdict.allowed:
             return Response(question, "blocked", "none", "none", verdict.reason,
-                            notes=[f"guardrail: {verdict.category}"])
+                            notes=[f"guardrail: {verdict.category}"]), None
 
         notes: list[str] = []
         allow_llm = self.llm.available
@@ -118,36 +131,62 @@ class Assistant:
                              "using the built-in engine only until tomorrow.")
 
         plan = self.parser.parse(question, role)
+        last = next((t for t in reversed(history) if t.status != "blocked"), None)
+        follow_up = is_follow_up(question, plan)
+        chat = [(t.question, t.answer) for t in history if t.status == "ok"][-3:]
+
+        # Follow-up to a document answer: search with the earlier question as context.
+        cited = {src["document"] for src in (last.response.get("sources") or [])} if last else set()
+        if last and last.route == DOCS and follow_up and (
+                plan is None or self.kb.names_a_section(question, cited)):
+            notes.append(f"Follow-up to: \"{last.question}\"")
+            return self._docs_response(question, role, allow_llm, usage, notes, chat,
+                                       search=f"{last.question} {question}"), None
+
+        # Follow-up to a data answer: change only what the new question mentions.
+        data_score, doc_score = score(question, None)
+        if last and last.plan and (follow_up or plan is None) and doc_score <= data_score:
+            merged = self.parser.follow_up(Plan(**last.plan), question, role)
+            if merged is not None:
+                notes.append(f"Follow-up understood as: {describe_plan(merged)}.")
+                return self._data_response(question, role, merged, allow_llm, usage, notes,
+                                           chat), merged
+
         try:
             chosen, route_usage = route(question, plan, self.llm, allow_llm)
         except LLMError:
             chosen, route_usage = (DATA if plan else DOCS), Usage()
         usage.add(route_usage)
-
         if chosen == DATA:
-            try:
-                answer = self.data_agent.answer(question, role, allow_llm=allow_llm, plan=plan)
-            except NotUnderstoodError:
-                return self._fallback_to_docs(question, role, allow_llm, usage, notes)
-            except AccessDeniedError as exc:
-                return Response(question, "denied", DATA, "builtin" if plan else "openai",
-                                str(exc), notes=notes)
-            except (UnsafeSQLError, QueryError, LLMError) as exc:
-                return Response(question, "error", DATA, "openai" if not plan else "builtin",
-                                f"Sorry, I couldn't answer that: {exc}", notes=notes)
-            usage.add(answer.usage)
-            notes.extend(answer.result.notes)
-            return Response(question, "ok", DATA, answer.engine, answer.text,
-                            sql=answer.result.sql, columns=answer.result.columns,
-                            rows=answer.result.rows, truncated=answer.result.truncated,
-                            chart=answer.chart, notes=notes)
+            return self._data_response(question, role, plan, allow_llm, usage, notes,
+                                       chat), plan
+        return self._docs_response(question, role, allow_llm, usage, notes, chat), None
 
-        return self._docs_response(question, role, allow_llm, usage, notes)
+    def _data_response(self, question: str, role, plan: Plan | None, allow_llm: bool,
+                       usage: Usage, notes: list[str], chat) -> Response:
+        try:
+            answer = self.data_agent.answer(question, role, allow_llm=allow_llm, plan=plan,
+                                            history=chat)
+        except NotUnderstoodError:
+            return self._fallback_to_docs(question, role, allow_llm, usage, notes)
+        except AccessDeniedError as exc:
+            return Response(question, "denied", DATA, "builtin" if plan else "openai",
+                            str(exc), notes=notes)
+        except (UnsafeSQLError, QueryError, LLMError) as exc:
+            return Response(question, "error", DATA, "openai" if not plan else "builtin",
+                            f"Sorry, I couldn't answer that: {exc}", notes=notes)
+        usage.add(answer.usage)
+        notes.extend(answer.result.notes)
+        return Response(question, "ok", DATA, answer.engine, answer.text,
+                        sql=answer.result.sql, columns=answer.result.columns,
+                        rows=answer.result.rows, truncated=answer.result.truncated,
+                        chart=answer.chart, notes=notes)
 
     def _docs_response(self, question: str, role, allow_llm: bool, usage: Usage,
-                       notes: list[str]) -> Response:
+                       notes: list[str], chat=(), search: str | None = None) -> Response:
         try:
-            docs = self.docs_agent.answer(question, role, allow_llm=allow_llm)
+            docs = self.docs_agent.answer(question, role, allow_llm=allow_llm,
+                                          search=search, history=list(chat))
         except LLMError as exc:
             return Response(question, "error", DOCS, "openai", str(exc), notes=notes)
         usage.add(docs.usage)
@@ -169,3 +208,16 @@ class Assistant:
         return Response(question, "not_understood", DATA, "builtin",
                         f"I couldn't match that question to the data or the documents. {hint}",
                         notes=notes)
+
+
+_FOLLOW_UP_START = re.compile(
+    r"^\s*(and|what about|how about|now|same|only|just|but|also|instead|then|ok(ay)?|"
+    r"what if|show (me )?(it|that|this|them)|break (it|that) down|split|for|in|by|per|"
+    r"excluding|except|without|compare|versus|vs\.?)\b", re.IGNORECASE)
+
+
+def is_follow_up(question: str, plan: Plan | None) -> bool:
+    """Questions that only make sense with the previous one, e.g. 'and in 2024?'."""
+    if _FOLLOW_UP_START.search(question):
+        return True
+    return plan is None and len(question.split()) <= 6

@@ -12,7 +12,6 @@ RUN pip install -r requirements.txt
 
 COPY datapilot ./datapilot
 COPY docs_corpus ./docs_corpus
-COPY eval ./eval
 COPY ui ./ui
 COPY docker/entrypoint-api.sh ./docker/entrypoint-api.sh
 

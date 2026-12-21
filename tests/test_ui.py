@@ -63,3 +63,19 @@ def test_admin_sees_usage_page(wired_ui):
     at.sidebar.radio[0].set_value("Usage").run()
     assert not at.exception
     assert any(m.label == "Questions" for m in at.metric)
+
+
+def test_follow_up_in_the_web_app_and_reopen_chat(wired_ui):
+    at = log_in(AppTest.from_file(UI_SCRIPT, default_timeout=60), "analyst")
+    at.chat_input[0].set_value("Revenue by month in 2025").run()
+    at.chat_input[0].set_value("what about 2024?").run()
+    assert not at.exception
+    assert any("Follow-up understood as" in c.value for c in at.caption)
+    first_id = at.session_state.conversation_id
+
+    at.sidebar.button[0].click().run()            # "New chat"
+    assert "conversation_id" not in at.session_state and not at.session_state.messages
+    chat_buttons = [b for b in at.sidebar.button if b.label.startswith("Revenue by month")]
+    chat_buttons[0].click().run()                  # reopen from "Recent chats"
+    assert at.session_state.conversation_id == first_id
+    assert len(at.session_state.messages) == 4

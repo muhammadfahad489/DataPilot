@@ -4,6 +4,7 @@
   import-olist    load the real Olist dataset from a folder of CSV files
   create-user     add a user (or reset a password with --replace)
   ask             ask a question from the terminal
+  chat            interactive chat with conversation memory
   evaluate        run the accuracy test set
 """
 
@@ -13,6 +14,7 @@ import argparse
 import getpass
 import json
 import sys
+from pathlib import Path
 
 from .config import get_settings
 from .rbac import ROLES
@@ -49,8 +51,6 @@ def _create_demo_users(password: str | None) -> None:
 
 
 def cmd_import_olist(args: argparse.Namespace) -> int:
-    from pathlib import Path
-
     from .olist_import import import_olist
     from .seed import write_monthly_reports
 
@@ -97,11 +97,40 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_chat(args: argparse.Namespace) -> int:
+    """Interactive chat with memory: follow-ups like "and in 2024?" use earlier answers."""
+    from .assistant import Assistant
+    from .store import User
+
+    assistant = Assistant(get_settings(), _store())
+    user = User(f"cli-{args.role}", args.role)
+    conversation_id = None
+    print(f"DataPilot chat as {args.role}. Empty line or Ctrl+C to quit.")
+    while True:
+        try:
+            question = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not question:
+            return 0
+        response = assistant.ask(user, question, conversation_id)
+        conversation_id = response.conversation_id
+        print(f"[{response.route} / {response.engine}] {response.answer}")
+        for note in response.notes:
+            print(f"  ({note})")
+        for row in response.rows[:10]:
+            print("  " + " | ".join("" if v is None else str(v) for v in row))
+
+
 def cmd_evaluate(args: argparse.Namespace) -> int:
     from .evaluation import run_evaluation
 
-    report = run_evaluation(args.cases, verbose=args.verbose)
+    report = run_evaluation(samples=args.samples, seed=args.seed, attacks=args.attacks,
+                            verbose=args.verbose)
     print(report.text())
+    if args.json:
+        Path(args.json).write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
     return 0 if report.passed(args.min_score) else 1
 
 
@@ -135,9 +164,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_ask)
 
-    p = sub.add_parser("evaluate", help="run the evaluation set")
-    p.add_argument("--cases", default=None, help="path to a cases JSON file")
+    p = sub.add_parser("chat", help="interactive chat with conversation memory")
+    p.add_argument("--role", choices=list(ROLES), default="analyst")
+    p.set_defaults(func=cmd_chat)
+
+    p = sub.add_parser("evaluate", help="run the generated accuracy evaluation")
+    p.add_argument("--samples", type=int, default=150, help="generated data questions")
+    p.add_argument("--attacks", type=int, default=40, help="generated attack prompts")
+    p.add_argument("--seed", type=int, default=7, help="change it for a new question set")
     p.add_argument("--min-score", type=float, default=0.9)
+    p.add_argument("--json", help="also write the full report to this file")
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(func=cmd_evaluate)
 

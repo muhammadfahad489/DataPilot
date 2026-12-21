@@ -87,6 +87,10 @@ def test_every_metric_and_breakdown_runs(settings):
     admin = get_role("admin")
     for metric, dimension in itertools.product(METRICS, [None, *DIMENSIONS]):
         plan = Plan(metric=metric, dimension=dimension, year="2025")
+        if plan.unsupported_reason():
+            with pytest.raises(ValueError):
+                plan.to_sql()
+            continue
         result = run_query(settings.data_db_path, plan.to_sql(), admin)
         assert result.columns, (metric, dimension)
         assert isinstance(summarize(plan, result.columns, result.rows), str)
@@ -98,6 +102,8 @@ def test_restricted_roles_get_clean_refusals_not_errors(settings):
         role = get_role(role_name)
         plan = Plan(metric=metric, dimension=dimension,
                     use_customer_id=not role.view_pii)
+        if plan.unsupported_reason():
+            continue
         with contextlib.suppress(AccessDeniedError):
             run_query(settings.data_db_path, plan.to_sql(), role)
 

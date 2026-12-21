@@ -17,9 +17,9 @@ from . import __version__
 from .assistant import Assistant
 from .auth import AuthError, create_token, read_token
 from .config import Settings, get_settings
-from .knowledge import SUPPORTED_SUFFIXES, load_document
+from .knowledge import BINARY_SUFFIXES, SUPPORTED_SUFFIXES, load_document
 from .rbac import ROLES, get_role
-from .store import AppStore, User
+from .store import AppStore, ConversationNotFoundError, User
 
 log = logging.getLogger("datapilot.api")
 
@@ -33,6 +33,8 @@ class LoginRequest(BaseModel):
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = Field(default=None, max_length=64,
+                                        description="Continue an earlier conversation")
 
 
 class RateLimiter:
@@ -142,7 +144,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not app_state.ask_limiter.allow(user.username):
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                                 "Too many questions in a short time. Wait a minute.")
-        return app_state.assistant.ask(user, body.question).to_dict()
+        try:
+            return app_state.assistant.ask(user, body.question, body.conversation_id).to_dict()
+        except ConversationNotFoundError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.") from None
+
+    @app.get("/conversations")
+    def conversations(user: Annotated[User, Depends(current_user)],
+                      app_state: Annotated[AppState, Depends(get_state)]) -> list[dict]:
+        return app_state.store.list_conversations(user.username)
+
+    @app.get("/conversations/{conversation_id}")
+    def conversation(conversation_id: str, user: Annotated[User, Depends(current_user)],
+                     app_state: Annotated[AppState, Depends(get_state)]) -> dict:
+        try:
+            return app_state.store.get_conversation(conversation_id, user.username)
+        except ConversationNotFoundError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.") from None
+
+    @app.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+    def delete_conversation(conversation_id: str, user: Annotated[User, Depends(current_user)],
+                            app_state: Annotated[AppState, Depends(get_state)]) -> None:
+        try:
+            app_state.store.delete_conversation(conversation_id, user.username)
+        except ConversationNotFoundError:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found.") from None
 
     @app.get("/schema")
     def schema(user: Annotated[User, Depends(current_user)],
@@ -171,7 +197,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         name = Path(file.filename or "").name
         suffix = Path(name).suffix.lower()
         if suffix not in SUPPORTED_SUFFIXES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Upload a .md, .txt or .pdf file.")
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "Upload a .md, .txt, .pdf or .docx file.")
         role_list = [r.strip().lower() for r in roles.split(",") if r.strip()] or list(ROLES)
         unknown = [r for r in role_list if r not in ROLES]
         if unknown:
@@ -188,9 +215,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         while target.exists():
             counter += 1
             target = uploads / f"{safe_stem}_{counter}{suffix}"
-        header = (f"---\ntitle: {title.strip() or safe_stem.replace('_', ' ').title()}\n"
-                  f"roles: [{', '.join(role_list)}]\n---\n")
-        if suffix == ".pdf":
+        # Word/PDF files keep their own title unless the uploader gave one.
+        chosen_title = title.strip() or (None if suffix in BINARY_SUFFIXES
+                                         else safe_stem.replace("_", " ").title())
+        header = ("---\n" + (f"title: {chosen_title}\n" if chosen_title else "")
+                  + f"roles: [{', '.join(role_list)}]\n---\n")
+        if suffix in BINARY_SUFFIXES:
             target.write_bytes(content)
             target.with_suffix(".roles").write_text(header, encoding="utf-8")
         else:
