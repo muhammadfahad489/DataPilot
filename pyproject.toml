@@ -3,6 +3,8 @@ name = "datapilot"
 version = "1.0.0"
 description = "Ask questions about e-commerce data and company documents in plain English, with role-based access."
 requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Muhammad Fahad" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

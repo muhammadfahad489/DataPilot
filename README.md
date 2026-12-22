@@ -95,7 +95,7 @@ The sample data is synthetic, but shaped like the public [Olist Brazilian e-comm
 python -m datapilot import-olist path/to/olist-csv-folder
 ```
 
-Olist has no customer names or contact details, so those columns stay empty.
+Olist has no customer names or contact details, so those columns stay empty. The Olist dataset has its own license (CC BY-NC-SA 4.0) and isn't included in this repository.
 
 ## API
 
@@ -203,3 +203,7 @@ tests/                pytest suite
 - Document search is keyword-based (BM25 with light stemming). It works well on policy-style text but doesn't understand synonyms the way embeddings would.
 - The login rate limiter and question rate limiter are in-memory, so they're per process. Behind several API workers, use a shared store such as Redis.
 - SQLite suits a demo and small teams. For large data, point the same design at Postgres with a read-only database role.
+
+## License
+
+MIT © 2026 Muhammad Fahad. See [LICENSE](LICENSE).
